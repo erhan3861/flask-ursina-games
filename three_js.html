@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Three.js • Flask Tag Demo (Single HTML)</title>
+  <style>
+    html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#0b0f26; color:#eaf0ff; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    #ui {
+      position: fixed; inset: 16px auto auto 16px; z-index: 10;
+      width: 340px; border-radius: 16px;
+      background: rgba(255,255,255,0.06);
+      border: 1px solid rgba(255,255,255,0.12);
+      box-shadow: 0 18px 60px rgba(0,0,0,0.35);
+      backdrop-filter: blur(10px);
+      padding: 14px;
+    }
+    #ui h1 { font-size: 14px; margin: 0 0 10px 0; opacity: .9; }
+    .row { display:flex; gap:8px; margin-bottom:8px; }
+    .row > * { flex:1; }
+    input, button {
+      border-radius: 12px; border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.06);
+      color:#eaf0ff; padding: 10px 10px; outline:none;
+    }
+    input::placeholder { color: rgba(234,240,255,0.55); }
+    button { cursor:pointer; font-weight: 600; }
+    button:hover { background: rgba(255,255,255,0.10); }
+    #status {
+      margin-top: 10px; font-size: 12px; line-height: 1.35;
+      padding: 10px; border-radius: 12px;
+      background: rgba(0,0,0,0.25);
+      border: 1px solid rgba(255,255,255,0.10);
+      white-space: pre-wrap;
+      min-height: 70px;
+    }
+    #hint {
+      position: fixed; left: 16px; bottom: 16px; z-index: 10;
+      font-size: 12px; opacity: .85;
+      background: rgba(0,0,0,0.28);
+      border: 1px solid rgba(255,255,255,0.10);
+      padding: 10px 12px; border-radius: 12px;
+      backdrop-filter: blur(8px);
+    }
+    canvas { display:block; }
+  </style>
+</head>
+
+<body>
+  <div id="ui">
+    <h1>Flask Tag • Three.js (Single HTML)</h1>
+
+    <div class="row">
+      <input id="serverUrl" placeholder="Server URL" />
+    </div>
+    <div class="row">
+      <input id="roomCode" placeholder="Room Code (örn: ABCD)" />
+      <input id="username" placeholder="Username" />
+    </div>
+    <div class="row">
+      <button id="joinBtn">Odaya Katıl</button>
+      <button id="leaveBtn" disabled>Ayrıl</button>
+    </div>
+
+    <div id="status">Bağlanmak için bilgileri gir.</div>
+  </div>
+
+  <div id="hint">
+    Kontrol: WASD / Ok tuşları • Shift = Koş • Yaklaşınca tag otomatik gönderilir
+  </div>
+
+  <script type="module">
+    import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
+
+    // -----------------------------
+    // UI + Network State
+    // -----------------------------
+    const $serverUrl = document.getElementById("serverUrl");
+    const $roomCode  = document.getElementById("roomCode");
+    const $username  = document.getElementById("username");
+    const $joinBtn   = document.getElementById("joinBtn");
+    const $leaveBtn  = document.getElementById("leaveBtn");
+    const $status    = document.getElementById("status");
+
+    // Varsayılanlar (istersen değiştir)
+    $serverUrl.value = "http://127.0.0.1:5000";
+    $roomCode.value  = "ABCD";
+    $username.value  = "Guest" + Math.floor(100 + Math.random() * 900);
+
+    let connected = false;
+    let pid = null;
+    let seed = null;
+
+    let lastRole = "runner";
+    let lastOppRole = "runner";
+    let lastServerStatus = "WAITING";
+    let lastTimeLeft = 60;
+    let winnerName = "";
+
+    // Tag sinyali (tek sefer)
+    let tagSent = false;
+
+    function setStatus(text) {
+      $status.textContent = text;
+    }
+
+    async function joinRoom() {
+      const server = $serverUrl.value.trim();
+      const room_code = $roomCode.value.trim();
+      const username = $username.value.trim() || "Guest";
+
+      if (!server || !room_code) {
+        setStatus("Server URL ve Room Code zorunlu.");
+        return;
+      }
+
+      setStatus("Bağlanıyor...");
+      tagSent = false;
+
+      try {
+        const r = await fetch(`${server}/join_room`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, room_code })
+        });
+
+        const data = await r.json();
+
+        if (data.status === "error") {
+          setStatus("Join error: Oda dolu olabilir veya room_code hatalı.");
+          return;
+        }
+
+        pid = data.pid;
+        seed = data.seed;
+        connected = true;
+
+        $joinBtn.disabled = true;
+        $leaveBtn.disabled = false;
+        $serverUrl.disabled = true;
+        $roomCode.disabled = true;
+        $username.disabled = true;
+
+        setStatus(
+          `Bağlandı ✅\n` +
+          `pid: ${pid}\n` +
+          `seed: ${seed}\n` +
+          `durum: ${data.status.toUpperCase()}`
+        );
+      } catch (err) {
+        setStatus("Bağlantı hatası: Sunucu erişilemiyor veya CORS kapalı.\n" + err);
+      }
+    }
+
+    function leaveRoom() {
+      connected = false;
+      pid = null;
+      seed = null;
+
+      $joinBtn.disabled = false;
+      $leaveBtn.disabled = true;
+      $serverUrl.disabled = false;
+      $roomCode.disabled = false;
+      $username.disabled = false;
+
+      setStatus("Ayrıldın. Tekrar bağlanabilirsin.");
+    }
+
+    async function sendUpdate(x, y, z, tagged=false) {
+      const server = $serverUrl.value.trim();
+      const code = $roomCode.value.trim();
+
+      const r = await fetch(`${server}/update`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, pid, x, y, z, tagged })
+      });
+
+      return await r.json();
+    }
+
+    $joinBtn.addEventListener("click", joinRoom);
+    $leaveBtn.addEventListener("click", leaveRoom);
+
+    // -----------------------------
+    // Three.js Scene
+    // -----------------------------
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.Fog(0x0b0f26, 20, 120);
+
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 500);
+    camera.position.set(0, 10, 14);
+
+    const ambient = new THREE.AmbientLight(0xffffff, 0.55);
+    scene.add(ambient);
+
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+    dir.position.set(8, 16, 10);
+    scene.add(dir);
+
+    const grid = new THREE.GridHelper(80, 80, 0xffffff, 0xffffff);
+    grid.material.opacity = 0.12;
+    grid.material.transparent = true;
+    scene.add(grid);
+
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(200, 200),
+      new THREE.MeshStandardMaterial({ color: 0x0f173d, roughness: 0.95, metalness: 0.0 })
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = 0;
+    scene.add(ground);
+
+    // Player meshes
+    const me = new THREE.Mesh(
+      new THREE.SphereGeometry(0.6, 24, 24),
+      new THREE.MeshStandardMaterial({ color: 0x44ff88 })
+    );
+    me.position.set(0, 2, 0);
+    scene.add(me);
+
+    const opp = new THREE.Mesh(
+      new THREE.BoxGeometry(1.2, 1.2, 1.2),
+      new THREE.MeshStandardMaterial({ color: 0xff6677 })
+    );
+    opp.position.set(3, 2, 0);
+    scene.add(opp);
+
+    // Basit "arena" sınırı
+    const ARENA = 18;
+
+    // -----------------------------
+    // Controls (WASD / Arrows)
+    // -----------------------------
+    const keys = new Set();
+    window.addEventListener("keydown", (e) => keys.add(e.key.toLowerCase()));
+    window.addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
+
+    function clampToArena(pos) {
+      pos.x = Math.max(-ARENA, Math.min(ARENA, pos.x));
+      pos.z = Math.max(-ARENA, Math.min(ARENA, pos.z));
+      pos.y = 2.0;
+    }
+
+    // -----------------------------
+    // Game Loop
+    // -----------------------------
+    const clock = new THREE.Clock();
+
+    // Sunucu update poll (Hz)
+    const UPDATE_MS = 80; // ~12.5Hz
+    let pollTimer = null;
+
+    function startPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+
+      pollTimer = setInterval(async () => {
+        if (!connected || !pid) return;
+
+        // Tag mantığı: yakalama mesafesi
+        const dist = me.position.distanceTo(opp.position);
+        const TAG_DIST = 1.25;
+
+        let sendTagged = false;
+
+        // Rol bilgisi en son sunucu cevabından geliyor
+        // - Tagger yakınsa "tagged=true" gönderip kazanır.
+        // - Runner, tagger ona yakınsa "tagged=true" gönderip "yakalandım" der (tagger kazanır).
+        if (!tagSent && lastServerStatus === "PLAYING" && dist < TAG_DIST) {
+          if (lastRole === "tagger") {
+            sendTagged = true;
+            tagSent = true;
+          } else if (lastRole === "runner" && lastOppRole === "tagger") {
+            sendTagged = true;
+            tagSent = true;
+          }
+        }
+
+        try {
+          const data = await sendUpdate(me.position.x, me.position.y, me.position.z, sendTagged);
+
+          if (data.status === "KICKED") {
+            setStatus("KICKED: Oda/oyuncu yok veya zaman aşımı.\nTekrar katıl.");
+            leaveRoom();
+            return;
+          }
+
+          lastServerStatus = data.status;
+          lastTimeLeft = data.time ?? 60;
+          lastRole = data.role ?? "runner";
+          lastOppRole = data.opp_role ?? "runner";
+          winnerName = data.winner ?? "";
+
+          // Opponent konumunu güncelle
+          if (typeof data.opp_x === "number") opp.position.x = data.opp_x;
+          if (typeof data.opp_y === "number") opp.position.y = data.opp_y;
+          if (typeof data.opp_z === "number") opp.position.z = data.opp_z;
+
+          // UI
+          let uiText =
+            `Bağlı ✅  pid=${pid}  seed=${seed}\n` +
+            `Durum: ${String(lastServerStatus)}  Süre: ${String(lastTimeLeft)}\n` +
+            `Ben: ${lastRole} | Rakip: ${lastOppRole}\n` +
+            `Mesafe: ${me.position.distanceTo(opp.position).toFixed(2)}\n`;
+
+          if (lastServerStatus === "WAITING") uiText += `Rakip bekleniyor...\n`;
+          if (lastServerStatus === "GAME_OVER") uiText += `BİTTİ 🏁 Kazanan: ${winnerName || "?"}\n`;
+
+          if (tagSent) uiText += `Tag sinyali gönderildi ✅\n`;
+
+          setStatus(uiText);
+
+        } catch (err) {
+          setStatus("Update hatası (CORS / ağ / sunucu):\n" + err);
+        }
+
+      }, UPDATE_MS);
+    }
+
+    function stopPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = null;
+    }
+
+    // Join sonrası polling başlat
+    $joinBtn.addEventListener("click", () => {
+      // joinRoom async bittiğinde connected true olursa polling başlat
+      // küçük gecikme ile başlatıyoruz
+      setTimeout(() => { if (connected) startPolling(); }, 300);
+    });
+
+    $leaveBtn.addEventListener("click", () => {
+      stopPolling();
+    });
+
+    function animate() {
+      const dt = Math.min(0.05, clock.getDelta());
+
+      // Hareket yalnızca bağlıyken
+      if (connected && pid) {
+        const run = keys.has("shift");
+        const speed = run ? 8.0 : 4.5;
+
+        let dx = 0, dz = 0;
+        if (keys.has("w") || keys.has("arrowup")) dz -= 1;
+        if (keys.has("s") || keys.has("arrowdown")) dz += 1;
+        if (keys.has("a") || keys.has("arrowleft")) dx -= 1;
+        if (keys.has("d") || keys.has("arrowright")) dx += 1;
+
+        const v = new THREE.Vector3(dx, 0, dz);
+        if (v.lengthSq() > 0) {
+          v.normalize().multiplyScalar(speed * dt);
+          me.position.add(v);
+          clampToArena(me.position);
+        }
+      }
+
+      // Kamera: oyuncuyu takip et
+      const targetCamPos = new THREE.Vector3(me.position.x, me.position.y + 9, me.position.z + 14);
+      camera.position.lerp(targetCamPos, 0.08);
+      camera.lookAt(me.position.x, me.position.y, me.position.z);
+
+      renderer.render(scene, camera);
+      requestAnimationFrame(animate);
+    }
+    animate();
+
+    window.addEventListener("resize", () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // İlk bilgi
+    setStatus(
+      "1) Flask server çalışsın (CORS açık olmalı)\n" +
+      "2) Server URL, Room Code, Username gir\n" +
+      "3) Odaya Katıl'a bas\n\n" +
+      "Not: Aynı Room Code ile ikinci tarayıcı sekmesinden girersen oyun başlar."
+    );
+  </script>
+</body>
+</html>
